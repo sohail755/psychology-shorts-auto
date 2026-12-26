@@ -20,7 +20,7 @@ def generate_script():
         "Sirf bolne wala voiceover text do — koi title, hashtag, emoji, ya stage directions mat likho."
     )
     response = client.models.generate_content(
-   model="gemini-2.5-pro",
+ model="gemini-3.8-flash",
         contents=prompt,
     )
     text = response.text.strip()
