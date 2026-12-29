@@ -1,86 +1,209 @@
-import asyncio
+import base64
+import json
 import os
-import random
-import requests
-import edge_tts
+import subprocess
+from io import BytesIO
+from pathlib import Path
+
+from dotenv import load_dotenv
 from google import genai
-from moviepy.editor import VideoFileClip, AudioFileClip, concatenate_videoclips
+from google.genai import types
+from PIL import Image
+from sarvamai import SarvamAI
 
-# 1. API Keys read karein
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-PIXABAY_API_KEY = os.environ.get("PIXABAY_API_KEY")
+load_dotenv()
 
-# 2. Gemini se Hindi Psychology Fact script likhwana
-def generate_script():
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    prompt = (
-        "Ek engaging aur viral 30-second YouTube Shorts script likho Hindi (Devanagari) me "
-        "jo Psychology ya Human Behavior Fact par ho. "
-        "Shuruaat ek shocking hook line se karo. "
-        "Sirf bolne wala voiceover text do — koi title, hashtag, emoji, ya stage directions mat likho."
-    )
-    response = client.models.generate_content(
- model="gemini-3.8-flash",
+OUT_DIR = Path("output")
+OUT_DIR.mkdir(exist_ok=True)
+
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+SARVAM_API_KEY = os.environ["SARVAM_API_KEY"]
+SARVAM_SPEAKER = os.getenv("SARVAM_SPEAKER", "shubh_enhi_ads")
+LANGUAGE_CODE = os.getenv("SARVAM_LANG", "en-IN")
+TOPIC_SEED = os.getenv(
+    "TOPIC_SEED",
+    "Ancient Human History & Science Facts (surprising, verified, documentary-style)",
+)
+
+gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+sarvam_client = SarvamAI(api_subscription_key=SARVAM_API_KEY)
+
+STYLE_PREFIX = (
+    "Minimalist 2D stickman documentary illustration, clean black ink line art "
+    "on warm off-white parchment background, subtle warm amber highlight, "
+    "uncluttered composition, consistent thin stroke weight, vertical 9:16 framing, "
+    "no text or watermarks: "
+)
+
+
+def generate_script_and_scenes() -> dict:
+    prompt = f"""
+Create a 45-60 second YouTube Shorts documentary script about: {TOPIC_SEED}.
+Start with a compelling hook in the first 2 seconds.
+Return ONLY valid JSON with this exact schema:
+{{
+  "title": "short catchy YouTube title",
+  "description": "brief description with 3 hashtags",
+  "scenes": [
+    {{
+      "narration": "concise voiceover line for this scene",
+      "visual": "detailed 2D stickman visual description matching the narration"
+    }}
+  ]
+}}
+Generate 5 to 7 scenes. Keep narration clear, engaging, and factually accurate.
+If using Hindi or Hinglish, write Indic words in Devanagari script for best TTS quality.
+"""
+    resp = gemini_client.models.generate_content(
+        model="gemini-2.5-flash",
         contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.7,
+        ),
     )
-    text = response.text.strip()
-    print("Generated Script:\n", text)
-    return text
+    return json.loads(resp.text)
 
-# 3. Free Hindi AI Voiceover banana (Edge-TTS)
-async def create_voiceover(text, output_path="voice.mp3"):
-    communicate = edge_tts.Communicate(text, "hi-IN-MadhurNeural", rate="+5%")
-    await communicate.save(output_path)
 
-# 4. Pixabay se vertical HD video clip download karna
-def download_background_video(output_path="bg.mp4"):
-    keywords = ["mind", "brain", "thinking", "dark aesthetic", "city night", "abstract dark", "loneliness"]
-    query = random.choice(keywords)
-    url = f"https://pixabay.com/api/videos/?key={PIXABAY_API_KEY}&q={query}&per_page=10"
-    r = requests.get(url)
-    data = r.json()
+def synthesize_voiceover(text: str, out_wav: Path) -> Path:
+    resp = sarvam_client.text_to_speech.convert(
+        text=text[:2500],
+        language_code=LANGUAGE_CODE,
+        model="bulbul:v4-flash",
+        speaker=SARVAM_SPEAKER,
+        pace=1.05,
+        pitch=0.0,
+        loudness=1.1,
+        temperature=0.6,
+        speech_sample_rate=48000,
+    )
+    audio_b64 = resp.audios[0]
+    out_wav.write_bytes(base64.b64decode(audio_b64))
+    return out_wav
 
-    if not data.get("hits"):
-        url = f"https://pixabay.com/api/videos/?key={PIXABAY_API_KEY}&q=nature+dark&per_page=10"
-        data = requests.get(url).json()
 
-    hit = random.choice(data["hits"])
-    video_url = hit["videos"]["medium"]["url"]
-    print(f"Downloading video clip ({query}): {video_url}")
+def generate_stickman_image(visual_desc: str, out_png: Path) -> Path:
+    resp = gemini_client.models.generate_content(
+        model="gemini-nano-banana-3",
+        contents=STYLE_PREFIX + visual_desc,
+        config=types.GenerateContentConfig(
+            response_modalities=["IMAGE"],
+        ),
+    )
+    for part in resp.candidates[0].content.parts:
+        if part.inline_data and part.inline_data.data:
+            img = Image.open(BytesIO(part.inline_data.data))
+            img.save(out_png)
+            return out_png
+    raise RuntimeError(f"No image returned for prompt: {visual_desc}")
 
-    video_data = requests.get(video_url).content
-    with open(output_path, "wb") as f:
-        f.write(video_data)
 
-# 5. Audio + Video jodkar 9:16 YouTube Short banana
-def create_short_video(audio_path="voice.mp3", bg_path="bg.mp4", output_path="final_short.mp4"):
-    audio = AudioFileClip(audio_path)
-    bg = VideoFileClip(bg_path).without_audio()
+def render_scene_clip(img_path: Path, wav_path: Path, out_mp4: Path) -> Path:
+    cmd = [
+        "ffmpeg", "-y",
+        "-loop", "1", "-i", str(img_path),
+        "-i", str(wav_path),
+        "-c:v", "libx264", "-tune", "stillimage",
+        "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
+        "-c:a", "aac", "-b:a", "192k",
+        "-pix_fmt", "yuv420p",
+        "-shortest",
+        str(out_mp4),
+    ]
+    subprocess.run(cmd, check=True)
+    return out_mp4
 
-    # Video ko 9:16 (Vertical Shorts) crop karein
-    w, h = bg.size
-    target_w = int(h * 9 / 16)
-    if target_w < w:
-        x_center = w / 2
-        bg = bg.crop(x1=x_center - target_w / 2, y1=0, x2=x_center + target_w / 2, y2=h)
-    bg = bg.resize((720, 1280))
 
-    # Agar video clip audio se chhoti ho to loop karein
-    if bg.duration < audio.duration:
-        loops = int(audio.duration // bg.duration) + 1
-        bg = concatenate_videoclips([bg] * loops)
+def concat_clips(clips: list[Path], out_mp4: Path) -> Path:
+    list_file = OUT_DIR / "concat.txt"
+    list_file.write_text("\n".join(f"file '{c.name}'" for c in clips))
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "concat", "-safe", "0",
+        "-i", str(list_file),
+        "-c", "copy",
+        str(out_mp4),
+    ]
+    subprocess.run(cmd, check=True)
+    return out_mp4
 
-    final_video = bg.subclip(0, audio.duration).set_audio(audio)
-    final_video.write_videofile(output_path, fps=24, codec="libx264", audio_codec="aac")
-    audio.close()
-    bg.close()
-    final_video.close()
-    print("Video successfully ban gaya:", output_path)
+
+def main() -> None:
+    data = generate_script_and_scenes()
+    (OUT_DIR / "script.json").write_text(json.dumps(data, indent=2, ensure_ascii=False))
+
+    scene_clips: list[Path] = []
+    for idx, scene in enumerate(data["scenes"], start=1):
+        wav = OUT_DIR / f"scene_{idx:02d}.wav"
+        png = OUT_DIR / f"scene_{idx:02d}.png"
+        mp4 = OUT_DIR / f"scene_{idx:02d}.mp4"
+
+        synthesize_voiceover(scene["narration"], wav)
+        generate_stickman_image(scene["visual"], png)
+        render_scene_clip(png, wav, mp4)
+        scene_clips.append(mp4)
+
+    final_video = OUT_DIR / "final_short.mp4"
+    concat_clips(scene_clips, final_video)
+    print(f"Done! Created {final_video}")
+
 
 if __name__ == "__main__":
-    script = generate_script()
-    with open("script.txt", "w", encoding="utf-8") as f:
-        f.write(script)
-    asyncio.run(create_voiceover(script))
-    download_background_video()
-    create_short_video()
+    main()
+---
+3. .github/workflows/auto.yml
+name: YouTube Stickman Shorts Automation
+
+on:
+  schedule:
+    - cron: "30 4 * * *" # 10:00 AM IST daily
+  workflow_dispatch:
+    inputs:
+      topic_seed:
+        description: "Optional topic override"
+        required: false
+        default: "Ancient Human History & Science Facts"
+
+jobs:
+  build-short:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Generate Short video
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
+          SARVAM_SPEAKER: ${{ secrets.SARVAM_SPEAKER || 'shubh_enhi_ads' }}
+          SARVAM_LANG: ${{ vars.SARVAM_LANG || 'en-IN' }}
+          TOPIC_SEED: ${{ github.event.inputs.topic_seed || 'Ancient Human History & Science Facts' }}
+        run: python main.py
+
+      - name: Upload video artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: youtube-short-${{ github.run_id }}
+          path: |
+            output/final_short.mp4
+            output/script.json
+---
+Setup Instructions
+Commit main.py, requirements.txt, and .github/workflows/auto.yml to your GitHub repository.
+In GitHub, go to Settings → Secrets and variables → Actions and add:
+GEMINI_API_KEY (Secret)
+SARVAM_API_KEY (Secret)
+SARVAM_SPEAKER (Optional Secret, defaults to shubh_enhi_ads)
+SARVAM_LANG (Optional Variable, defaults to en-IN)
+Trigger the workflow manually from the Actions tab to generate your first test video.
